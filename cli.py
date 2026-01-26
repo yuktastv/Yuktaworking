@@ -23,7 +23,7 @@ from producthunt_scraper import ProductHuntScraper
 
 app = typer.Typer(
     name="producthunt-scraper",
-    help="Scrape products from Product Hunt",
+    help="Scrape products from Product Hunt with founder/maker information",
     add_completion=False,
 )
 console = Console()
@@ -68,21 +68,69 @@ def display_table(products: list):
     console.print(table)
 
 
+def display_makers_table(products: list):
+    """Display maker information in a table format."""
+    table = Table(title="Makers / Founders Information", show_lines=True)
+    table.add_column("Product", style="green", width=20)
+    table.add_column("Maker", style="cyan", width=20)
+    table.add_column("Headline", width=30)
+    table.add_column("Email", style="yellow", width=25)
+    table.add_column("Socials", width=40)
+
+    for product in products:
+        product_name = product.get("productName", "N/A") or "N/A"
+
+        # Iterate through makers
+        maker_num = 1
+        while f"makerName{maker_num}" in product:
+            name = product.get(f"makerName{maker_num}") or "N/A"
+            headline = product.get(f"makerHeadline{maker_num}") or ""
+            headline = headline[:27] + "..." if len(headline) > 30 else headline
+            email = product.get(f"makerEmail{maker_num}") or "-"
+
+            # Collect social links
+            socials = []
+            if product.get(f"makerTwitterUrl{maker_num}"):
+                socials.append("Twitter")
+            if product.get(f"makerLinkedinUrl{maker_num}"):
+                socials.append("LinkedIn")
+            if product.get(f"makerGithubUrl{maker_num}"):
+                socials.append("GitHub")
+            if product.get(f"makerWebsiteUrl{maker_num}"):
+                socials.append("Website")
+
+            socials_str = ", ".join(socials) if socials else "-"
+
+            table.add_row(
+                product_name if maker_num == 1 else "",
+                name,
+                headline,
+                email,
+                socials_str
+            )
+            maker_num += 1
+
+    console.print(table)
+
+
 @app.command()
 def product(
     url: str = typer.Argument(..., help="Product Hunt product URL"),
     output: Optional[str] = typer.Option(None, "-o", "--output", help="Output file path"),
     format: str = typer.Option("json", "-f", "--format", help="Output format: json, jsonl"),
+    enrich: bool = typer.Option(True, "--enrich/--no-enrich", help="Scrape maker profiles for socials & emails"),
 ):
     """Scrape a single product by URL."""
+    desc = "Scraping product" + (" with maker enrichment..." if enrich else "...")
+
     with Progress(
         SpinnerColumn(),
         TextColumn("[progress.description]{task.description}"),
         console=console,
     ) as progress:
-        progress.add_task(description="Scraping product...", total=None)
+        progress.add_task(description=desc, total=None)
 
-        with ProductHuntScraper() as scraper:
+        with ProductHuntScraper(enrich_maker_profiles=enrich) as scraper:
             product_data = scraper.scrape_product_page(url)
             result = product_data.to_flat_dict()
 
@@ -96,24 +144,30 @@ def leaderboard(
     output: Optional[str] = typer.Option(None, "-o", "--output", help="Output file path"),
     format: str = typer.Option("json", "-f", "--format", help="Output format: json, jsonl"),
     table: bool = typer.Option(False, "-t", "--table", help="Display as table"),
+    makers_table: bool = typer.Option(False, "--makers", help="Display makers table"),
+    enrich: bool = typer.Option(True, "--enrich/--no-enrich", help="Scrape maker profiles for socials & emails"),
 ):
     """Scrape products from the leaderboard."""
     if period not in ["daily", "weekly", "monthly"]:
         console.print("[red]Invalid period. Use: daily, weekly, monthly[/red]")
         raise typer.Exit(1)
 
+    desc = f"Scraping {period} leaderboard" + (" with maker enrichment..." if enrich else "...")
+
     with Progress(
         SpinnerColumn(),
         TextColumn("[progress.description]{task.description}"),
         console=console,
     ) as progress:
-        progress.add_task(description=f"Scraping {period} leaderboard...", total=None)
+        progress.add_task(description=desc, total=None)
 
-        with ProductHuntScraper() as scraper:
+        with ProductHuntScraper(enrich_maker_profiles=enrich) as scraper:
             products = scraper.scrape_leaderboard(period, limit)
             results = [p.to_flat_dict() for p in products]
 
-    if table:
+    if makers_table:
+        display_makers_table(results)
+    elif table:
         display_table(results)
     else:
         save_results(results, output, format)
@@ -126,20 +180,26 @@ def search(
     output: Optional[str] = typer.Option(None, "-o", "--output", help="Output file path"),
     format: str = typer.Option("json", "-f", "--format", help="Output format: json, jsonl"),
     table: bool = typer.Option(False, "-t", "--table", help="Display as table"),
+    makers_table: bool = typer.Option(False, "--makers", help="Display makers table"),
+    enrich: bool = typer.Option(True, "--enrich/--no-enrich", help="Scrape maker profiles for socials & emails"),
 ):
     """Search for products by query."""
+    desc = f"Searching for '{query}'" + (" with maker enrichment..." if enrich else "...")
+
     with Progress(
         SpinnerColumn(),
         TextColumn("[progress.description]{task.description}"),
         console=console,
     ) as progress:
-        progress.add_task(description=f"Searching for '{query}'...", total=None)
+        progress.add_task(description=desc, total=None)
 
-        with ProductHuntScraper() as scraper:
+        with ProductHuntScraper(enrich_maker_profiles=enrich) as scraper:
             products = scraper.search_products(query, limit)
             results = [p.to_flat_dict() for p in products]
 
-    if table:
+    if makers_table:
+        display_makers_table(results)
+    elif table:
         display_table(results)
     else:
         save_results(results, output, format)
@@ -151,6 +211,7 @@ def batch(
     output: Optional[str] = typer.Option(None, "-o", "--output", help="Output file path"),
     format: str = typer.Option("json", "-f", "--format", help="Output format: json, jsonl"),
     delay: float = typer.Option(1.0, "-d", "--delay", help="Delay between requests in seconds"),
+    enrich: bool = typer.Option(True, "--enrich/--no-enrich", help="Scrape maker profiles for socials & emails"),
 ):
     """Scrape multiple products from a file of URLs."""
     import time
@@ -159,9 +220,11 @@ def batch(
     urls = [u.strip() for u in urls if u.strip()]
 
     console.print(f"[cyan]Found {len(urls)} URLs to scrape[/cyan]")
+    if enrich:
+        console.print("[cyan]Maker profile enrichment: enabled[/cyan]")
 
     results = []
-    with ProductHuntScraper() as scraper:
+    with ProductHuntScraper(enrich_maker_profiles=enrich) as scraper:
         for i, url in enumerate(urls, 1):
             console.print(f"[yellow]Scraping {i}/{len(urls)}:[/yellow] {url}")
             try:
@@ -183,23 +246,83 @@ def homepage(
     output: Optional[str] = typer.Option(None, "-o", "--output", help="Output file path"),
     format: str = typer.Option("json", "-f", "--format", help="Output format: json, jsonl"),
     table: bool = typer.Option(False, "-t", "--table", help="Display as table"),
+    makers_table: bool = typer.Option(False, "--makers", help="Display makers table"),
+    enrich: bool = typer.Option(True, "--enrich/--no-enrich", help="Scrape maker profiles for socials & emails"),
 ):
     """Scrape products from the homepage."""
+    desc = "Scraping homepage" + (" with maker enrichment..." if enrich else "...")
+
     with Progress(
         SpinnerColumn(),
         TextColumn("[progress.description]{task.description}"),
         console=console,
     ) as progress:
-        progress.add_task(description="Scraping homepage...", total=None)
+        progress.add_task(description=desc, total=None)
 
-        with ProductHuntScraper() as scraper:
+        with ProductHuntScraper(enrich_maker_profiles=enrich) as scraper:
             products = scraper.scrape_homepage_products(limit=limit)
             results = [p.to_flat_dict() for p in products]
 
-    if table:
+    if makers_table:
+        display_makers_table(results)
+    elif table:
         display_table(results)
     else:
         save_results(results, output, format)
+
+
+@app.command()
+def makers(
+    url: str = typer.Argument(..., help="Product Hunt product URL"),
+    output: Optional[str] = typer.Option(None, "-o", "--output", help="Output file path"),
+):
+    """Extract only maker/founder information from a product."""
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        console=console,
+    ) as progress:
+        progress.add_task(description="Extracting maker information...", total=None)
+
+        with ProductHuntScraper(enrich_maker_profiles=True) as scraper:
+            product_data = scraper.scrape_product_page(url)
+            result = product_data.to_flat_dict()
+
+    # Extract only maker fields
+    makers_data = []
+    maker_num = 1
+    while f"makerName{maker_num}" in result:
+        maker = {
+            "name": result.get(f"makerName{maker_num}"),
+            "username": result.get(f"makerUsername{maker_num}"),
+            "headline": result.get(f"makerHeadline{maker_num}"),
+            "profileUrl": result.get(f"makerProfileUrl{maker_num}"),
+            "twitterUrl": result.get(f"makerTwitterUrl{maker_num}"),
+            "linkedinUrl": result.get(f"makerLinkedinUrl{maker_num}"),
+            "githubUrl": result.get(f"makerGithubUrl{maker_num}"),
+            "websiteUrl": result.get(f"makerWebsiteUrl{maker_num}"),
+            "facebookUrl": result.get(f"makerFacebookUrl{maker_num}"),
+            "instagramUrl": result.get(f"makerInstagramUrl{maker_num}"),
+            "email": result.get(f"makerEmail{maker_num}"),
+            "emailStatus": result.get(f"makerEmailStatus{maker_num}"),
+            "followersCount": result.get(f"makerFollowersCount{maker_num}"),
+            "followingCount": result.get(f"makerFollowingCount{maker_num}"),
+            "productsMadeCount": result.get(f"makerProductsMadeCount{maker_num}"),
+        }
+        makers_data.append(maker)
+        maker_num += 1
+
+    output_data = {
+        "productName": result.get("productName"),
+        "productUrl": result.get("productUrl"),
+        "makers": makers_data,
+    }
+
+    if output:
+        Path(output).write_text(json.dumps(output_data, indent=2), encoding="utf-8")
+        console.print(f"[green]Maker data saved to {output}[/green]")
+    else:
+        print(json.dumps(output_data, indent=2))
 
 
 if __name__ == "__main__":

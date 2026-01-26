@@ -22,6 +22,23 @@ from bs4 import BeautifulSoup
 # GraphQL endpoint
 GRAPHQL_URL = "https://www.producthunt.com/frontend/graphql"
 
+# Email extraction patterns
+EMAIL_PATTERNS = [
+    # Standard email pattern
+    r'[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}',
+    # Obfuscated patterns (at -> @, dot -> .)
+    r'[a-zA-Z0-9._%+-]+\s*[\[\(]?\s*at\s*[\]\)]?\s*[a-zA-Z0-9.-]+\s*[\[\(]?\s*dot\s*[\]\)]?\s*[a-zA-Z]{2,}',
+]
+
+# Social media URL patterns for extraction
+SOCIAL_PATTERNS = {
+    'twitter': r'(?:https?://)?(?:www\.)?(?:twitter\.com|x\.com)/([a-zA-Z0-9_]+)',
+    'linkedin': r'(?:https?://)?(?:www\.)?linkedin\.com/(?:in|company)/([a-zA-Z0-9_-]+)',
+    'github': r'(?:https?://)?(?:www\.)?github\.com/([a-zA-Z0-9_-]+)',
+    'facebook': r'(?:https?://)?(?:www\.)?facebook\.com/([a-zA-Z0-9._-]+)',
+    'instagram': r'(?:https?://)?(?:www\.)?instagram\.com/([a-zA-Z0-9._]+)',
+}
+
 # Default headers to mimic browser
 DEFAULT_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -43,6 +60,16 @@ class MakerInfo:
     profile_url: Optional[str] = None
     email: Optional[str] = None
     email_status: Optional[str] = None
+    # Additional social links
+    linkedin_url: Optional[str] = None
+    github_url: Optional[str] = None
+    website_url: Optional[str] = None
+    facebook_url: Optional[str] = None
+    instagram_url: Optional[str] = None
+    # Profile metadata
+    followers_count: Optional[int] = None
+    following_count: Optional[int] = None
+    products_made_count: Optional[int] = None
 
 
 @dataclass
@@ -88,6 +115,16 @@ class ProductData:
             result[f"makerProfileUrl{i}"] = maker.profile_url
             result[f"makerEmail{i}"] = maker.email
             result[f"makerEmailStatus{i}"] = maker.email_status
+            # Additional social links
+            result[f"makerLinkedinUrl{i}"] = maker.linkedin_url
+            result[f"makerGithubUrl{i}"] = maker.github_url
+            result[f"makerWebsiteUrl{i}"] = maker.website_url
+            result[f"makerFacebookUrl{i}"] = maker.facebook_url
+            result[f"makerInstagramUrl{i}"] = maker.instagram_url
+            # Profile metadata
+            result[f"makerFollowersCount{i}"] = maker.followers_count
+            result[f"makerFollowingCount{i}"] = maker.following_count
+            result[f"makerProductsMadeCount{i}"] = maker.products_made_count
 
         return result
 
@@ -95,9 +132,27 @@ class ProductData:
 class ProductHuntScraper:
     """Scraper for Product Hunt products."""
 
-    def __init__(self, timeout: int = 30, max_retries: int = 3):
+    def __init__(
+        self,
+        timeout: int = 30,
+        max_retries: int = 3,
+        enrich_maker_profiles: bool = True,
+        request_delay: float = 0.5,
+    ):
+        """
+        Initialize the scraper.
+
+        Args:
+            timeout: Request timeout in seconds
+            max_retries: Number of retry attempts for failed requests
+            enrich_maker_profiles: Whether to scrape maker profile pages for additional info
+            request_delay: Delay between requests when scraping profiles (rate limiting)
+        """
         self.timeout = timeout
         self.max_retries = max_retries
+        self.enrich_maker_profiles = enrich_maker_profiles
+        self.request_delay = request_delay
+        self._maker_cache = {}  # Cache scraped maker profiles
         self.client = httpx.Client(
             headers=DEFAULT_HEADERS,
             timeout=timeout,
@@ -252,7 +307,7 @@ class ProductHuntScraper:
                 if maker:
                     product.makers.append(maker)
 
-    def _parse_maker(self, maker_data: dict) -> Optional[MakerInfo]:
+    def _parse_maker(self, maker_data: dict, enrich: bool = None) -> Optional[MakerInfo]:
         """Parse maker information from data."""
         if not isinstance(maker_data, dict):
             return None
@@ -271,11 +326,310 @@ class ProductHuntScraper:
         if twitter_username:
             maker.twitter_url = f"https://twitter.com/{twitter_username}"
 
-        # Email (if available)
+        # Email (if available from initial data)
         maker.email = maker_data.get("email")
         maker.email_status = maker_data.get("emailStatus")
 
+        # Enrich maker profile if enabled
+        should_enrich = enrich if enrich is not None else self.enrich_maker_profiles
+        if should_enrich and maker.username:
+            self._enrich_maker_profile(maker)
+
         return maker
+
+    def _enrich_maker_profile(self, maker: MakerInfo):
+        """
+        Scrape the maker's profile page for additional information.
+
+        This fetches social links, emails, and profile statistics.
+        """
+        if not maker.username:
+            return
+
+        # Check cache first
+        if maker.username in self._maker_cache:
+            cached = self._maker_cache[maker.username]
+            self._copy_maker_data(cached, maker)
+            return
+
+        profile_url = f"https://www.producthunt.com/@{maker.username}"
+
+        try:
+            # Add delay for rate limiting
+            if self.request_delay > 0:
+                time.sleep(self.request_delay)
+
+            response = self._make_request(profile_url)
+            soup = BeautifulSoup(response.text, "lxml")
+
+            # Extract from Next.js data
+            self._extract_maker_from_nextjs(soup, maker)
+
+            # Extract social links from page
+            self._extract_social_links(soup, maker)
+
+            # Extract emails from page content
+            self._extract_emails(soup, response.text, maker)
+
+            # Cache the result
+            self._maker_cache[maker.username] = maker
+
+        except Exception:
+            # Silently fail - we still have basic maker info
+            pass
+
+    def _extract_maker_from_nextjs(self, soup: BeautifulSoup, maker: MakerInfo):
+        """Extract maker data from Next.js __NEXT_DATA__."""
+        next_data_script = soup.find("script", {"id": "__NEXT_DATA__"})
+        if not next_data_script or not next_data_script.string:
+            return
+
+        try:
+            next_data = json.loads(next_data_script.string)
+            props = next_data.get("props", {}).get("pageProps", {})
+
+            # User data might be in different locations
+            user_data = props.get("user") or props.get("profile")
+
+            if not user_data:
+                # Try apolloState
+                apollo_state = props.get("apolloState", {})
+                for key, value in apollo_state.items():
+                    if key.startswith("User:") and isinstance(value, dict):
+                        user_data = value
+                        break
+
+            if user_data:
+                self._parse_user_data(user_data, maker)
+
+        except (json.JSONDecodeError, KeyError, TypeError):
+            pass
+
+    def _parse_user_data(self, user_data: dict, maker: MakerInfo):
+        """Parse user profile data."""
+        # Update basic info if not set
+        if not maker.name:
+            maker.name = user_data.get("name")
+        if not maker.headline:
+            maker.headline = user_data.get("headline")
+
+        # Social links from profile
+        if not maker.twitter_url:
+            twitter = user_data.get("twitterUsername")
+            if twitter:
+                maker.twitter_url = f"https://twitter.com/{twitter}"
+
+        # Website
+        maker.website_url = user_data.get("websiteUrl") or user_data.get("website")
+
+        # Profile statistics
+        maker.followers_count = user_data.get("followersCount")
+        maker.following_count = user_data.get("followingCount")
+        maker.products_made_count = user_data.get("madePosts", {}).get("totalCount") if isinstance(user_data.get("madePosts"), dict) else user_data.get("madePostsCount")
+
+        # Check for social links in profile links array
+        links = user_data.get("links", []) or user_data.get("socialLinks", [])
+        if isinstance(links, list):
+            for link in links:
+                url = link.get("url") if isinstance(link, dict) else link
+                if url:
+                    self._categorize_social_link(url, maker)
+
+    def _extract_social_links(self, soup: BeautifulSoup, maker: MakerInfo):
+        """Extract social links from page HTML."""
+        # Find all links on the page
+        all_links = soup.find_all("a", href=True)
+
+        for link in all_links:
+            href = link.get("href", "")
+            self._categorize_social_link(href, maker)
+
+    def _categorize_social_link(self, url: str, maker: MakerInfo):
+        """Categorize a URL into the appropriate social link field."""
+        if not url:
+            return
+
+        url_lower = url.lower()
+
+        # LinkedIn
+        if not maker.linkedin_url and ("linkedin.com/in/" in url_lower or "linkedin.com/company/" in url_lower):
+            maker.linkedin_url = url if url.startswith("http") else f"https://{url}"
+
+        # GitHub
+        elif not maker.github_url and "github.com/" in url_lower:
+            # Exclude github.com only URLs
+            match = re.search(SOCIAL_PATTERNS['github'], url)
+            if match and match.group(1) not in ['', 'features', 'enterprise', 'pricing', 'login', 'signup']:
+                maker.github_url = url if url.startswith("http") else f"https://{url}"
+
+        # Facebook
+        elif not maker.facebook_url and "facebook.com/" in url_lower:
+            maker.facebook_url = url if url.startswith("http") else f"https://{url}"
+
+        # Instagram
+        elif not maker.instagram_url and "instagram.com/" in url_lower:
+            maker.instagram_url = url if url.startswith("http") else f"https://{url}"
+
+        # Twitter/X (if not already set)
+        elif not maker.twitter_url and ("twitter.com/" in url_lower or "x.com/" in url_lower):
+            maker.twitter_url = url if url.startswith("http") else f"https://{url}"
+
+        # Personal website (non-social URLs)
+        elif not maker.website_url and url.startswith("http"):
+            # Exclude known social/platform URLs
+            excluded = ['producthunt.com', 'twitter.com', 'x.com', 'linkedin.com',
+                       'github.com', 'facebook.com', 'instagram.com', 'youtube.com',
+                       'medium.com', 'dribbble.com', 'behance.net']
+            if not any(exc in url_lower for exc in excluded):
+                maker.website_url = url
+
+    def _extract_emails(self, soup: BeautifulSoup, html_text: str, maker: MakerInfo):
+        """Extract emails from the page."""
+        if maker.email:  # Already have an email
+            return
+
+        emails_found = set()
+
+        # Method 1: Find mailto links
+        mailto_links = soup.find_all("a", href=re.compile(r"^mailto:", re.I))
+        for link in mailto_links:
+            href = link.get("href", "")
+            email = href.replace("mailto:", "").split("?")[0].strip()
+            if self._is_valid_email(email):
+                emails_found.add(email.lower())
+
+        # Method 2: Regex search in text content
+        for pattern in EMAIL_PATTERNS:
+            matches = re.findall(pattern, html_text, re.I)
+            for match in matches:
+                email = self._normalize_email(match)
+                if email and self._is_valid_email(email):
+                    emails_found.add(email.lower())
+
+        # Method 3: Search in specific elements (bio, about sections)
+        text_elements = soup.find_all(['p', 'span', 'div'], string=re.compile(r'@'))
+        for elem in text_elements:
+            text = elem.get_text()
+            for pattern in EMAIL_PATTERNS:
+                matches = re.findall(pattern, text, re.I)
+                for match in matches:
+                    email = self._normalize_email(match)
+                    if email and self._is_valid_email(email):
+                        emails_found.add(email.lower())
+
+        # Filter out common false positives
+        filtered_emails = self._filter_emails(emails_found, maker)
+
+        if filtered_emails:
+            # Prefer email matching maker's name or username
+            best_email = self._select_best_email(filtered_emails, maker)
+            maker.email = best_email
+            maker.email_status = "extracted"
+
+    def _is_valid_email(self, email: str) -> bool:
+        """Check if an email address is valid."""
+        if not email or len(email) < 5:
+            return False
+
+        # Basic validation
+        if '@' not in email or '.' not in email.split('@')[-1]:
+            return False
+
+        # Check for common invalid patterns
+        invalid_patterns = [
+            'example.com', 'test.com', 'domain.com',
+            '@2x', '@3x',  # Image suffixes
+            '.png', '.jpg', '.gif', '.svg',  # File extensions
+        ]
+        email_lower = email.lower()
+        return not any(pat in email_lower for pat in invalid_patterns)
+
+    def _normalize_email(self, email: str) -> Optional[str]:
+        """Normalize obfuscated email patterns."""
+        if not email:
+            return None
+
+        # Handle "at" -> "@" and "dot" -> "."
+        normalized = email.lower()
+        normalized = re.sub(r'\s*[\[\(]?\s*at\s*[\]\)]?\s*', '@', normalized)
+        normalized = re.sub(r'\s*[\[\(]?\s*dot\s*[\]\)]?\s*', '.', normalized)
+        normalized = normalized.strip()
+
+        return normalized if '@' in normalized else None
+
+    def _filter_emails(self, emails: set, maker: MakerInfo) -> set:
+        """Filter out false positive emails."""
+        filtered = set()
+
+        # Common false positives to exclude
+        exclude_domains = [
+            'producthunt.com', 'sentry.io', 'cloudflare.com',
+            'google.com', 'facebook.com', 'twitter.com',
+            'imgix.net', 'amazonaws.com', 'cloudinary.com',
+        ]
+
+        for email in emails:
+            domain = email.split('@')[-1].lower()
+
+            # Skip known false positive domains
+            if any(exc in domain for exc in exclude_domains):
+                continue
+
+            # Skip if it looks like an image/file reference
+            if re.search(r'\.(png|jpg|jpeg|gif|svg|webp)$', email, re.I):
+                continue
+
+            filtered.add(email)
+
+        return filtered
+
+    def _select_best_email(self, emails: set, maker: MakerInfo) -> str:
+        """Select the best email from candidates based on relevance to maker."""
+        if not emails:
+            return None
+
+        if len(emails) == 1:
+            return emails.pop()
+
+        # Score emails based on relevance
+        scored = []
+        for email in emails:
+            score = 0
+            email_lower = email.lower()
+            local_part = email_lower.split('@')[0]
+
+            # Prefer emails containing maker's name
+            if maker.name:
+                name_parts = maker.name.lower().split()
+                for part in name_parts:
+                    if part in local_part:
+                        score += 10
+
+            # Prefer emails containing username
+            if maker.username and maker.username.lower() in local_part:
+                score += 5
+
+            # Prefer shorter, cleaner emails
+            score -= len(email) * 0.1
+
+            scored.append((email, score))
+
+        # Sort by score (highest first)
+        scored.sort(key=lambda x: x[1], reverse=True)
+        return scored[0][0]
+
+    def _copy_maker_data(self, source: MakerInfo, target: MakerInfo):
+        """Copy data from source maker to target maker."""
+        for field in ['linkedin_url', 'github_url', 'website_url', 'facebook_url',
+                     'instagram_url', 'followers_count', 'following_count',
+                     'products_made_count']:
+            if getattr(source, field) and not getattr(target, field):
+                setattr(target, field, getattr(source, field))
+
+        # Only copy email if target doesn't have one
+        if source.email and not target.email:
+            target.email = source.email
+            target.email_status = source.email_status
 
     def scrape_homepage_products(self, date: str = None, limit: int = 20) -> list:
         """
@@ -581,49 +935,52 @@ class ProductHuntScraper:
         return products
 
 
-def scrape_product(url: str) -> dict:
+def scrape_product(url: str, enrich_makers: bool = True) -> dict:
     """
     Convenience function to scrape a single product.
 
     Args:
         url: Product Hunt product URL
+        enrich_makers: Whether to scrape maker profiles for additional info (socials, emails)
 
     Returns:
         Dictionary with product data in Apify-compatible format
     """
-    with ProductHuntScraper() as scraper:
+    with ProductHuntScraper(enrich_maker_profiles=enrich_makers) as scraper:
         product = scraper.scrape_product_page(url)
         return product.to_flat_dict()
 
 
-def scrape_leaderboard(period: str = "daily", limit: int = 20) -> list:
+def scrape_leaderboard(period: str = "daily", limit: int = 20, enrich_makers: bool = True) -> list:
     """
     Convenience function to scrape leaderboard.
 
     Args:
         period: "daily", "weekly", or "monthly"
         limit: Maximum number of products
+        enrich_makers: Whether to scrape maker profiles for additional info (socials, emails)
 
     Returns:
         List of dictionaries with product data
     """
-    with ProductHuntScraper() as scraper:
+    with ProductHuntScraper(enrich_maker_profiles=enrich_makers) as scraper:
         products = scraper.scrape_leaderboard(period, limit)
         return [p.to_flat_dict() for p in products]
 
 
-def search_products(query: str, limit: int = 20) -> list:
+def search_products(query: str, limit: int = 20, enrich_makers: bool = True) -> list:
     """
     Convenience function to search products.
 
     Args:
         query: Search term
         limit: Maximum number of results
+        enrich_makers: Whether to scrape maker profiles for additional info (socials, emails)
 
     Returns:
         List of dictionaries with product data
     """
-    with ProductHuntScraper() as scraper:
+    with ProductHuntScraper(enrich_maker_profiles=enrich_makers) as scraper:
         products = scraper.search_products(query, limit)
         return [p.to_flat_dict() for p in products]
 
