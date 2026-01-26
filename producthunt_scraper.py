@@ -10,6 +10,7 @@ Scrapes product information from Product Hunt including:
 
 import json
 import re
+import subprocess
 import time
 from dataclasses import dataclass, field
 from typing import Optional
@@ -41,12 +42,20 @@ SOCIAL_PATTERNS = {
 
 # Default headers to mimic browser
 DEFAULT_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Accept": "application/json",
+    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
-    "Content-Type": "application/json",
-    "Origin": "https://www.producthunt.com",
-    "Referer": "https://www.producthunt.com/",
+    "Accept-Encoding": "gzip, deflate, br",
+    "Cache-Control": "no-cache",
+    "Pragma": "no-cache",
+    "Sec-Ch-Ua": '"Chromium";v="122", "Not(A:Brand";v="24", "Google Chrome";v="122"',
+    "Sec-Ch-Ua-Mobile": "?0",
+    "Sec-Ch-Ua-Platform": '"macOS"',
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "none",
+    "Sec-Fetch-User": "?1",
+    "Upgrade-Insecure-Requests": "1",
 }
 
 
@@ -170,7 +179,7 @@ class ProductHuntScraper:
         self.client.close()
 
     def _make_request(self, url: str, method: str = "GET", **kwargs) -> httpx.Response:
-        """Make HTTP request with retry logic."""
+        """Make HTTP request with retry logic and curl fallback."""
         last_error = None
         for attempt in range(self.max_retries):
             try:
@@ -182,11 +191,45 @@ class ProductHuntScraper:
                     raise ValueError(f"Unsupported method: {method}")
                 response.raise_for_status()
                 return response
+            except httpx.HTTPStatusError as e:
+                # Try curl fallback for 403 errors (bot detection)
+                if e.response.status_code == 403 and method == "GET":
+                    return self._curl_fallback(url)
+                last_error = e
+                if attempt < self.max_retries - 1:
+                    time.sleep(2 ** attempt)
             except httpx.HTTPError as e:
                 last_error = e
                 if attempt < self.max_retries - 1:
-                    time.sleep(2 ** attempt)  # Exponential backoff
+                    time.sleep(2 ** attempt)
         raise last_error
+
+    def _curl_fallback(self, url: str):
+        """Use curl as fallback when httpx is blocked."""
+        try:
+            result = subprocess.run(
+                [
+                    'curl', '-sL',
+                    '-H', f'User-Agent: {DEFAULT_HEADERS["User-Agent"]}',
+                    '-H', 'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                    '-H', 'Accept-Language: en-US,en;q=0.9',
+                    url
+                ],
+                capture_output=True,
+                text=True,
+                timeout=self.timeout
+            )
+            if result.returncode == 0 and result.stdout:
+                # Create a mock response object
+                class CurlResponse:
+                    def __init__(self, text, url):
+                        self.text = text
+                        self.url = url
+                        self.status_code = 200
+                return CurlResponse(result.stdout, url)
+            raise httpx.HTTPError(f"Curl failed with code {result.returncode}")
+        except subprocess.TimeoutExpired:
+            raise httpx.HTTPError("Curl request timed out")
 
     def _graphql_query(self, query: str, variables: dict = None) -> dict:
         """Execute a GraphQL query."""
@@ -205,40 +248,137 @@ class ProductHuntScraper:
         product = ProductData()
         product.product_url = url
 
-        # Extract product name from various sources
-        title_tag = soup.find("h1")
-        if title_tag:
-            product.product_name = title_tag.get_text(strip=True)
+        # Extract from LD+JSON structured data first (most reliable)
+        self._extract_ldjson_data(soup, product)
 
-        # Extract tagline
-        tagline_meta = soup.find("meta", {"name": "description"})
-        if tagline_meta:
-            product.product_tagline = tagline_meta.get("content", "")
+        # Extract from meta tags as fallback/supplement
+        self._extract_meta_tags(soup, product)
 
-        # Try to find structured data
+        # Extract from Next.js props if available (legacy)
+        self._extract_nextjs_data(soup, product)
+
+        # Extract product name from h1 as last resort
+        if not product.product_name:
+            title_tag = soup.find("h1")
+            if title_tag:
+                product.product_name = title_tag.get_text(strip=True)
+
+        return product
+
+    def _extract_ldjson_data(self, soup: BeautifulSoup, product: ProductData):
+        """Extract data from LD+JSON structured data."""
         script_tags = soup.find_all("script", {"type": "application/ld+json"})
+
         for script in script_tags:
             try:
                 data = json.loads(script.string)
-                if isinstance(data, dict):
-                    if data.get("@type") == "SoftwareApplication":
-                        product.product_name = data.get("name", product.product_name)
-                        product.product_description = data.get("description", "")
-                        if "aggregateRating" in data:
-                            rating = data["aggregateRating"]
-                            product.votes_count = rating.get("ratingCount", 0)
+
+                # Handle array of schemas
+                if isinstance(data, list):
+                    for item in data:
+                        self._parse_ldjson_item(item, product)
+                elif isinstance(data, dict):
+                    self._parse_ldjson_item(data, product)
+
             except (json.JSONDecodeError, TypeError):
                 continue
 
-        # Extract thumbnail from og:image
-        og_image = soup.find("meta", {"property": "og:image"})
-        if og_image:
-            product.product_thumbnail_url = og_image.get("content")
+    def _parse_ldjson_item(self, data: dict, product: ProductData):
+        """Parse a single LD+JSON item."""
+        if not isinstance(data, dict):
+            return
 
-        # Extract data from Next.js props if available
-        self._extract_nextjs_data(soup, product)
+        schema_type = data.get("@type", [])
+        if isinstance(schema_type, str):
+            schema_type = [schema_type]
 
-        return product
+        # WebApplication or Product schema has the main data
+        if any(t in schema_type for t in ["WebApplication", "SoftwareApplication", "Product"]):
+            if not product.product_name:
+                product.product_name = data.get("name")
+            if not product.product_description:
+                product.product_description = data.get("description")
+            if not product.product_thumbnail_url:
+                product.product_thumbnail_url = data.get("image")
+
+            # Extract votes from aggregateRating
+            rating = data.get("aggregateRating", {})
+            if rating and isinstance(rating, dict):
+                product.votes_count = rating.get("ratingCount", 0)
+
+            # Extract makers from author field
+            authors = data.get("author", [])
+            if isinstance(authors, dict):
+                authors = [authors]
+
+            for author in authors:
+                if isinstance(author, dict) and author.get("@type") == "Person":
+                    maker = MakerInfo()
+                    maker.name = author.get("name")
+
+                    # Extract username from URL
+                    author_url = author.get("url", "")
+                    if "/@" in author_url:
+                        maker.username = author_url.split("/@")[-1].split("?")[0].split("/")[0]
+                        maker.profile_url = author_url
+
+                    # Enrich maker profile if enabled
+                    if self.enrich_maker_profiles and maker.username:
+                        self._enrich_maker_profile(maker)
+
+                    product.makers.append(maker)
+
+            # Extract category as topic
+            category = data.get("applicationCategory")
+            if category and category not in product.topics:
+                product.topics.append(category)
+
+    def _extract_meta_tags(self, soup: BeautifulSoup, product: ProductData):
+        """Extract data from meta tags."""
+        # OG Image
+        if not product.product_thumbnail_url:
+            og_image = soup.find("meta", {"property": "og:image"})
+            if og_image:
+                product.product_thumbnail_url = og_image.get("content")
+
+        # OG Title (clean it up - remove " | Product Hunt")
+        if not product.product_name:
+            og_title = soup.find("meta", {"property": "og:title"})
+            if og_title:
+                title = og_title.get("content", "")
+                product.product_name = title.replace(" | Product Hunt", "").strip()
+
+        # Description/tagline
+        if not product.product_tagline:
+            desc_meta = soup.find("meta", {"name": "description"})
+            if desc_meta:
+                product.product_tagline = desc_meta.get("content", "")
+
+        # Twitter creator for maker info
+        twitter_creator = soup.find("meta", {"name": "twitter:creator"})
+        if twitter_creator and not product.makers:
+            twitter_handle = twitter_creator.get("content", "").lstrip("@")
+            if twitter_handle:
+                # Check if we have an author meta tag
+                author_meta = soup.find("meta", {"name": "author"})
+                maker = MakerInfo()
+                if author_meta:
+                    maker.name = author_meta.get("content")
+                maker.twitter_url = f"https://twitter.com/{twitter_handle}"
+
+                if self.enrich_maker_profiles and maker.name:
+                    # Try to find username from page links
+                    profile_links = soup.find_all("a", href=re.compile(r"producthunt\.com/@"))
+                    for link in profile_links:
+                        href = link.get("href", "")
+                        if "/@" in href:
+                            maker.username = href.split("/@")[-1].split("?")[0].split("/")[0]
+                            maker.profile_url = f"https://www.producthunt.com/@{maker.username}"
+                            self._enrich_maker_profile(maker)
+                            break
+
+                if maker.name or maker.twitter_url:
+                    product.makers.append(maker)
 
     def _extract_nextjs_data(self, soup: BeautifulSoup, product: ProductData):
         """Extract data from Next.js __NEXT_DATA__ script."""
