@@ -502,7 +502,10 @@ class ProductHuntScraper:
             response = self._make_request(profile_url)
             soup = BeautifulSoup(response.text, "lxml")
 
-            # Extract from Next.js data
+            # Extract from meta tags (most reliable for profiles)
+            self._extract_maker_from_meta(soup, maker)
+
+            # Extract from Next.js data (legacy)
             self._extract_maker_from_nextjs(soup, maker)
 
             # Extract social links from page
@@ -517,6 +520,27 @@ class ProductHuntScraper:
         except Exception:
             # Silently fail - we still have basic maker info
             pass
+
+    def _extract_maker_from_meta(self, soup: BeautifulSoup, maker: MakerInfo):
+        """Extract maker data from meta tags on profile page."""
+        # Twitter handle from twitter:creator
+        if not maker.twitter_url:
+            twitter_creator = soup.find("meta", {"name": "twitter:creator"})
+            if twitter_creator:
+                handle = twitter_creator.get("content", "").lstrip("@")
+                # Make sure it's not producthunt's handle
+                if handle and handle.lower() != "producthunt":
+                    maker.twitter_url = f"https://twitter.com/{handle}"
+
+        # Headline from description (format: "See what kind of products NAME (HEADLINE) likes...")
+        if not maker.headline:
+            desc_meta = soup.find("meta", {"name": "description"})
+            if desc_meta:
+                desc = desc_meta.get("content", "")
+                # Extract headline from parentheses
+                match = re.search(r'\(([^)]+)\)', desc)
+                if match:
+                    maker.headline = match.group(1)
 
     def _extract_maker_from_nextjs(self, soup: BeautifulSoup, maker: MakerInfo):
         """Extract maker data from Next.js __NEXT_DATA__."""
@@ -576,12 +600,53 @@ class ProductHuntScraper:
                     self._categorize_social_link(url, maker)
 
     def _extract_social_links(self, soup: BeautifulSoup, maker: MakerInfo):
-        """Extract social links from page HTML."""
-        # Find all links on the page
-        all_links = soup.find_all("a", href=True)
+        """Extract social links from page HTML - only from user profile section."""
+        # Skip site-wide navigation links by looking for profile-specific sections
+        # Product Hunt profile pages have social links near the user's name/bio
 
-        for link in all_links:
+        # Find links that are likely user social links (exclude navigation)
+        excluded_hrefs = [
+            '/topics', '/stories', '/about', '/advertise', '/apps',
+            '/newsletter', '/visit-streaks', '/golden-kitty-awards',
+            '/discussions', '/jobs', '/ship', '/makers', '/leaderboard',
+            'producthunt.com/@producthunt', 'producthunt.com/my/',
+            '/settings', '/notifications', '/collections',
+        ]
+
+        # Also exclude Product Hunt's own social accounts
+        excluded_social = [
+            'twitter.com/producthunt', 'x.com/producthunt',
+            'linkedin.com/company/producthunt',
+            'facebook.com/producthunt', 'instagram.com/producthunt',
+            'youtube.com/producthunt', 'tiktok.com/@producthunt',
+        ]
+
+        # Look for social links in specific containers
+        # Try to find the profile/bio section
+        profile_sections = soup.find_all(['section', 'div'], class_=re.compile(r'profile|user|bio|about|social', re.I))
+
+        links_to_check = []
+
+        # If we found profile sections, only look there
+        if profile_sections:
+            for section in profile_sections:
+                links_to_check.extend(section.find_all("a", href=True))
+        else:
+            # Fallback: look for links with social media icons or rel="me"
+            links_to_check = soup.find_all("a", href=True, rel="me")
+            links_to_check.extend(soup.find_all("a", href=re.compile(r'(linkedin|github|twitter|x\.com|facebook|instagram)\.com/', re.I)))
+
+        for link in links_to_check:
             href = link.get("href", "")
+
+            # Skip excluded navigation links
+            if any(exc in href.lower() for exc in excluded_hrefs):
+                continue
+
+            # Skip Product Hunt's own social accounts
+            if any(exc in href.lower() for exc in excluded_social):
+                continue
+
             self._categorize_social_link(href, maker)
 
     def _categorize_social_link(self, url: str, maker: MakerInfo):
