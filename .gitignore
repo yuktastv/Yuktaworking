@@ -1,6 +1,8 @@
 # Output files
 producthunt_data.json
 producthunt_data.csv
+slack_members.json
+slack_members.csv
 *.json
 *.csv
 
