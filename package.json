@@ -4,8 +4,8 @@
   "description": "Remotion video project",
   "scripts": {
     "start": "remotion studio",
-    "build": "remotion render MyComp out/video.mp4",
-    "render": "remotion render MyComp out/video.mp4"
+    "build": "remotion render IntentLea out/intentlea-intro.mp4",
+    "render": "remotion render IntentLea out/intentlea-intro.mp4"
   },
   "dependencies": {
     "@remotion/cli": "^4.0.0",
