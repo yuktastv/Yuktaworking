@@ -1,8 +1,13 @@
 # Output files
 producthunt_data.json
 producthunt_data.csv
-*.json
 *.csv
+out/
+
+# Node.js
+node_modules/
+.npm
+package-lock.json
 
 # Python
 __pycache__/
